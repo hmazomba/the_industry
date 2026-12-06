@@ -10,6 +10,8 @@ on:
         default: false
 permissions:
   contents: read
+env:
+  GIT_DEFAULT_HASH: sha256
 jobs:
   build:
     name: Build (${{ matrix.os }})
@@ -32,7 +34,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.ref_name }}
+          ref: ${{ github.head_ref || github.ref_name }}
       - uses: dtolnay/rust-toolchain@stable
       - name: Test and build (locked)
         run: |
