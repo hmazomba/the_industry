@@ -8,6 +8,9 @@ const HELP: &str = "Commands:
   /hf [search terms]     Search Hugging Face GGUFs and optionally download
   /pull [model]          Download through Ollama, then choose it
   /workflow [mode]       chat, image-prompt, video-prompt, speech-script
+  /style [name]          Prompt style: soleflow, anime-plus, unreal-plus
+  /image <prompt>        Generate an image (paid; confirms cost first)
+  /image-model [MODEL]   Show or set the image generation model
   /paste                 Enter multiple lines, finish with /end
   /save [path]           Save the most recent assistant response
   /status                Show provider, model, mode, and workspace
@@ -28,9 +31,9 @@ fn line(prompt: &str) -> Result<Option<String>> {
     Ok(Some(text.trim().to_owned()))
 }
 
-fn system(mode: &str) -> String {
+fn system(mode: &str, style: prompt_styles::PromptStyle) -> String {
     match mode {
-        "image-prompt" => PROMPT_ARCHITECT.to_owned(),
+        "image-prompt" => style.system_prompt().to_owned(),
         "video-prompt" => format!(
             "{CHAT_SYSTEM}\nWrite one finished video-generation prompt. Describe composition, motion, camera movement, and lighting. All people are adults. Return the prompt only."
         ),
@@ -204,6 +207,88 @@ async fn hf(client: &Client, settings: &mut Settings, query: &str) -> Result<()>
     pull(client, settings, &model).await
 }
 
+/// After an image prompt is generated, offer to render it as an image.
+/// Pricing and credits are verified first; this single confirmation is
+/// the only prompt (execution itself does not ask again). Failures here
+/// leave the conversation untouched — the prompt text is already saved
+/// in history and the session simply returns to the prompt.
+async fn offer_image_generation(
+    client: &Client,
+    settings: &Settings,
+    image_model: &str,
+    prompt: &str,
+    workspace: &Path,
+    messages: &mut Vec<Value>,
+) {
+    if settings.provider != Provider::Openrouter {
+        return;
+    }
+    let req = image::ImageRequest {
+        model: Some(image_model.to_owned()),
+        prompt: prompt.to_owned(),
+        n: 1,
+        aspect_ratio: None,
+        resolution: None,
+        quality: None,
+        output_format: None,
+        out: Some(workspace.to_path_buf()),
+        yes: true,
+        quiet: false,
+    };
+    let prepared = match image::prepare_image(client, settings, &req).await {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            eprintln!("\nsoleflow: image generation unavailable: {error:#}");
+            return;
+        }
+    };
+    println!(
+        "\nGenerate this prompt as an image with {}? (estimated ${:.4}{})",
+        prepared.model,
+        prepared.estimate_usd,
+        if prepared.upper_bound {
+            ", upper bound"
+        } else {
+            ""
+        }
+    );
+    match prepared.credits_before {
+        Some(remaining) => println!(
+            "Credits remaining: ${:.4} ({})",
+            remaining,
+            prepared.credits_source.as_deref().unwrap_or("OpenRouter")
+        ),
+        None => println!(
+            "Credits remaining: unknown ({})",
+            prepared
+                .credits_note
+                .as_deref()
+                .unwrap_or("credit balance unavailable")
+        ),
+    }
+    if !confirm("Generate? [y/N] ") {
+        return;
+    }
+    match image::execute_prepared(client, settings, &req, &prepared).await {
+        Ok(report) => {
+            if let Some(cost) = report.usage_cost_usd {
+                println!("Actual cost: ${cost:.4}");
+            }
+            messages.push(json!({
+                "role":"assistant",
+                "content":format!(
+                    "[Generated image with {} saved to {}]",
+                    report.model,
+                    report.files.join(", ")
+                )
+            }));
+        }
+        Err(error) => {
+            eprintln!("\nsoleflow: image generation failed: {error:#}");
+        }
+    }
+}
+
 pub async fn run(client: &Client, mut settings: Settings, args: ChatArgs) -> Result<()> {
     let workspace = args
         .workspace
@@ -213,21 +298,14 @@ pub async fn run(client: &Client, mut settings: Settings, args: ChatArgs) -> Res
         bail!("workspace must be a directory");
     }
     let mut mode = "chat".to_owned();
-    let mut messages = vec![json!({"role":"system","content":system(&mode)})];
-    println!(
-        "\nSoleflow {}\nWorkspace: {}\nProvider: {} | Model: {}\n",
-        env!("CARGO_PKG_VERSION"),
-        workspace.display(),
-        settings.provider.as_str(),
-        settings
-            .model
-            .as_deref()
-            .unwrap_or("auto (local text model)")
-    );
-    println!("Type /menu to choose a provider, model, or workflow. /help lists commands.");
+    let mut prompt_style = prompt_styles::PromptStyle::Soleflow;
+    let mut image_model = image::DEFAULT_IMAGE_MODEL.to_owned();
+    let mut messages = vec![json!({"role":"system","content":system(&mode, prompt_style)})];
+    let terminal = terminal_ui::Terminal::detect();
+    print!("{}", terminal.welcome(&settings, &workspace));
     let mut failed_input: Option<String> = None;
     loop {
-        let Some(mut input) = line(&format!("\n{} / {} > ", settings.provider.as_str(), mode))?
+        let Some(mut input) = line(&terminal_ui::Terminal::detect().prompt(&settings, &mode))?
         else {
             break;
         };
@@ -238,6 +316,7 @@ pub async fn run(client: &Client, mut settings: Settings, args: ChatArgs) -> Res
             if let Some(previous) = &failed_input {
                 input = previous.clone();
             } else {
+                println!();
                 println!("No failed message to retry.");
                 continue;
             }
@@ -245,10 +324,10 @@ pub async fn run(client: &Client, mut settings: Settings, args: ChatArgs) -> Res
         if input == "/exit" || input == "/quit" {
             break;
         }
+        // Blank line separating the echoed user line from CLI output.
+        println!();
         if input == "/menu" {
-            println!(
-                "1. Provider\n2. Browse models\n3. Workflow\n4. Hugging Face search\n5. Status\n6. Help"
-            );
+            println!("{}", terminal_ui::Terminal::detect().menu());
             let Some(index) = choose(6)? else {
                 continue;
             };
@@ -279,12 +358,25 @@ pub async fn run(client: &Client, mut settings: Settings, args: ChatArgs) -> Res
                         let modes=["chat","image-prompt","video-prompt","speech-script"];
                         let next=if arg.is_empty() {for (i,m) in modes.iter().enumerate() {println!("{}. {m}",i+1);} let Some(i)=choose(modes.len())? else {return Ok(());}; modes[i]} else {arg};
                         if !modes.contains(&next) {bail!("choose chat, image-prompt, video-prompt, or speech-script");}
-                        mode=next.into(); messages=vec![json!({"role":"system","content":system(&mode)})];
+                        mode=next.into(); messages=vec![json!({"role":"system","content":system(&mode, prompt_style)})];
                         println!("Workflow: {mode}. Started a fresh conversation.");
+                    }
+                    "/style" => {
+                        let styles=[prompt_styles::PromptStyle::Soleflow,prompt_styles::PromptStyle::AnimePlus,prompt_styles::PromptStyle::UnrealPlus];
+                        let next=if arg.is_empty() {for (i,s) in styles.iter().enumerate() {println!("{}. {} - {}",i+1,s.as_str(),s.description());} let Some(i)=choose(styles.len())? else {return Ok(());}; styles[i]} else {prompt_styles::PromptStyle::from_str(arg,true).map_err(anyhow::Error::msg)?};
+                        prompt_style=next;
+                        if mode=="image-prompt" {messages=vec![json!({"role":"system","content":system(&mode,prompt_style)})]; println!("Prompt style: {}. Started a fresh conversation.",next.as_str());}
+                        else {println!("Prompt style: {}. Applies to the image-prompt workflow.",next.as_str());}
                     }
                     "/hf" | "/pull" => {let value=if arg.is_empty() {line(if command=="/hf" {"Search terms> "} else {"Model ID> "})?.unwrap_or_default()} else {arg.into()}; if !value.is_empty() {if command=="/hf" {hf(client,&mut settings,&value).await?;} else {pull(client,&mut settings,&value).await?;}}}
                     "/status" => println!("Provider: {}\nModel: {}\nEndpoint: {}\nWorkflow: {}\nWorkspace: {}\nShell: {}",settings.provider.as_str(),settings.model.as_deref().unwrap_or("auto"),settings.base_url,mode,workspace.display(),args.allow_shell),
-                    "/clear" => {messages=vec![json!({"role":"system","content":system(&mode)})]; println!("Conversation cleared.");}
+                    "/image" => {
+                        let prompt_text=if arg.is_empty() {line("Image prompt> ")?.unwrap_or_default()} else {arg.to_owned()};
+                        if prompt_text.trim().is_empty() {bail!("usage: /image <prompt>");}
+                        image::generate(client,&settings,&image::ImageRequest{model:Some(image_model.clone()),prompt:prompt_text,n:1,aspect_ratio:None,resolution:None,quality:None,output_format:None,out:Some(workspace.clone()),yes:false,quiet:false}).await?;
+                    }
+                    "/image-model" => {if arg.is_empty() {println!("Image model: {image_model}");} else {image_model=arg.to_owned(); println!("Image model: {image_model}");}}
+                    "/clear" => {messages=vec![json!({"role":"system","content":system(&mode, prompt_style)})]; println!("Conversation cleared.");}
                     "/save" => {
                         let text=messages.iter().rev().find(|m| m["role"]=="assistant" && m["content"].is_string()).and_then(|m| m["content"].as_str()).context("no assistant response to save")?;
                         let path=if arg.is_empty() {line("Output filename inside workspace> ")?.unwrap_or_default()} else {arg.into()};
@@ -313,10 +405,13 @@ pub async fn run(client: &Client, mut settings: Settings, args: ChatArgs) -> Res
             if input.trim().is_empty() {
                 continue;
             }
+            // Blank line separating the pasted user message from the reply.
+            println!();
         }
         let checkpoint = messages.len();
         messages.push(json!({"role":"user","content":input}));
         println!("Working...");
+        let mut completed_prompt: Option<String> = None;
         let generation = async {
             let model = resolved_model(client, &settings).await?;
             if mode == "chat" {
@@ -337,6 +432,7 @@ pub async fn run(client: &Client, mut settings: Settings, args: ChatArgs) -> Res
                     bail!("model returned no text; use /models to select another");
                 }
                 messages.push(json!({"role":"assistant","content":text}));
+                completed_prompt = Some(text.clone());
                 if response["_soleflow_streamed"] != true {
                     println!("\nSoleflow> {}", text.trim());
                 }
@@ -356,6 +452,18 @@ pub async fn run(client: &Client, mut settings: Settings, args: ChatArgs) -> Res
                 "soleflow: {error:#}\nUse /retry to resend, /models to change models, or /provider to switch."
             );
             println!("\nReady. The failed turn was not saved. Type /retry or enter a new message.");
+        } else if mode == "image-prompt" {
+            if let Some(prompt_text) = completed_prompt {
+                offer_image_generation(
+                    client,
+                    &settings,
+                    &image_model,
+                    &prompt_text,
+                    &workspace,
+                    &mut messages,
+                )
+                .await;
+            }
         }
     }
     Ok(())
@@ -377,6 +485,19 @@ mod tests {
         assert_eq!(s.base_url, OLLAMA_URL);
         assert!(s.model.is_none());
         assert!(s.api_key.is_none());
+    }
+    #[test]
+    fn image_prompt_workflow_uses_the_selected_style() {
+        assert!(system("image-prompt", prompt_styles::PromptStyle::Soleflow).contains("foot"));
+        assert!(
+            system("image-prompt", prompt_styles::PromptStyle::AnimePlus)
+                .contains("Semi-realistic photorealistic anime")
+        );
+        assert!(
+            system("image-prompt", prompt_styles::PromptStyle::UnrealPlus)
+                .contains("Unreal Engine 5")
+        );
+        assert!(system("chat", prompt_styles::PromptStyle::UnrealPlus).contains("Soleflow"));
     }
     #[test]
     fn default_launch_enters_interactive_mode() {

@@ -9,6 +9,12 @@ cargo run --release
 Type `/menu` for numbered provider, model, and workflow choices. Type naturally
 to chat with the agent. Configure the session without leaving the terminal:
 
+In a real terminal the session opens with the rich splash — block SOLEFLOW
+logo and session/command panel — modelled on the OpenCode and
+Claude Code CLIs, and adapts to narrow terminals. Set `SOLEFLOW_UI=plain`
+for the plain text banner and prompt (also used automatically when output is
+piped), or `SOLEFLOW_UI=rich` to force the rich rendering.
+
 Chat responses stream as they arrive. Generation has a 60-second response-header
 deadline, a 45-second idle deadline between received chunks, and a 300-second
 overall deadline including the one permitted automatic retry. Keepalive comments
@@ -120,6 +126,38 @@ soleflow init
 
 Use `soleflow --help` and `soleflow <command> --help` for flags and examples.
 
+### Generate an image (paid)
+
+`soleflow image` spends OpenRouter credits, so it first reads the model's
+live per-image pricing and your remaining credits (`/credits`, falling back
+to the `/auth/key` limit), shows the estimated cost, and asks for
+confirmation. Nothing is generated when the estimate exceeds your balance
+or you decline. `--yes` skips the prompt but never the credits check;
+`--json` requires `--yes`.
+
+```powershell
+soleflow image "A red panda astronaut in a cozy cabin" --out .\artifacts\panda.png
+soleflow --model meta/muse-image image "Warm window light, cozy reading nook" --n 2 --out .\artifacts
+soleflow image "A quiet studio still life" --image-model black-forest-labs/flux-3-1-image --quality low --resolution 1K
+```
+
+In chat, `/image <prompt>` does the same against the workspace; `/image-model`
+shows or sets the model. In the `image-prompt` workflow, after a prompt is
+generated the CLI offers to render it as an image (same pricing, credit
+check, and one confirmation; the image is saved into the workspace).
+Declining or a failed image step leaves the prompt and conversation intact.
+The one-shot command can do the same in a single run:
+
+```powershell
+soleflow prompt "A cozy window-seat portrait" --generate-image --image-out .\artifacts
+``` The starting models are
+`recraft/recraft-v4.1-flash-v2` (default), `black-forest-labs/flux-3-1-image`,
+`meta/muse-image`, and `krea/krea-2-medium-turbo`; any OpenRouter image model
+with discoverable pricing may be used. Parameters such as `--aspect-ratio`,
+`--quality`, and `--resolution` are validated against the model's supported
+values before any charge. The response's actual `usage.cost` is reported
+after generation.
+
 ### Generate one prompt
 
 ```powershell
@@ -128,6 +166,14 @@ soleflow prompt "Use this composition, with a warm studio mood" --image .\refere
 ```
 
 `--focus` accepts `auto`, `soles`, `nails`, `arches`, `tops`, or `side`. `auto` lets the model select the emphasis from the concept and image. Supported reference formats are JPEG, PNG, WebP, and GIF.
+
+`--style` selects the prompt architect: `soleflow` (default, foot-focused),
+`anime-plus` (semi-realistic photorealistic anime), or `unreal-plus`
+(photorealistic Unreal Engine 5). The plus styles produce strictly SFW,
+fully-clothed, exaggerated plus-size hourglass prompts for an adult comic
+app, and reject `--focus`. In chat, `/style [name]` chooses the style for
+the `image-prompt` workflow (starting a fresh conversation when switched
+mid-workflow).
 
 Reference images are sent to the configured model endpoint. OpenRouter requests leave the local machine; Ollama requests stay local when using the default localhost endpoint.
 

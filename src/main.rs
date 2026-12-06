@@ -10,8 +10,11 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 use std::time::Duration;
 mod catalog;
+mod image;
 mod interactive;
 mod ollama;
+mod prompt_styles;
+mod terminal_ui;
 mod transport;
 
 const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1";
@@ -81,7 +84,7 @@ struct Cli {
     #[arg(long, global = true, env = "SOLEFLOW_BASE_URL")]
     base_url: Option<String>,
 
-    /// Emit JSON for prompt, models, and doctor commands
+    /// Emit JSON for prompt, models, doctor, and image commands
     #[arg(long, global = true)]
     json: bool,
 
@@ -95,6 +98,8 @@ enum CliCommand {
     Chat(ChatArgs),
     /// Turn a concept or reference image into exactly one image prompt
     Prompt(PromptArgs),
+    /// Generate an image with a paid OpenRouter image model (checks credits and asks to confirm)
+    Image(ImageArgs),
     /// List available models (free models only by default)
     Models(ModelsArgs),
     /// Download an Ollama library model or Hugging Face GGUF via Ollama
@@ -155,6 +160,64 @@ struct PromptArgs {
     /// Save the generated prompt to a file
     #[arg(long)]
     out: Option<PathBuf>,
+
+    /// Prompt style: soleflow (foot-focused), anime-plus, or unreal-plus
+    #[arg(long, value_enum, default_value = "soleflow")]
+    style: prompt_styles::PromptStyle,
+
+    /// Also generate an image from the finished prompt (paid; asks to confirm)
+    #[arg(long)]
+    generate_image: bool,
+
+    /// Image model for --generate-image
+    #[arg(long = "image-model")]
+    image_model: Option<String>,
+
+    /// Output file or directory for the --generate-image result
+    #[arg(long = "image-out")]
+    image_out: Option<PathBuf>,
+
+    /// Skip the confirmation for --generate-image (--json requires this)
+    #[arg(long)]
+    yes: bool,
+}
+
+#[derive(Args)]
+struct ImageArgs {
+    /// Image prompt text
+    prompt: String,
+
+    /// OpenRouter image model ID (defaults to recraft/recraft-v4.1-flash-v2, or --model)
+    #[arg(long = "image-model")]
+    model: Option<String>,
+
+    /// Number of images (subject to the model's per-request maximum)
+    #[arg(long = "n", default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=10))]
+    n: u32,
+
+    /// Aspect ratio, e.g. 1:1, 3:2, 16:9 (validated against the model)
+    #[arg(long)]
+    aspect_ratio: Option<String>,
+
+    /// Resolution tier, e.g. 1K or 2K (validated against the model)
+    #[arg(long)]
+    resolution: Option<String>,
+
+    /// Rendering quality, e.g. low or high (validated against the model)
+    #[arg(long)]
+    quality: Option<String>,
+
+    /// Output format: png, jpeg, or webp (validated against the model)
+    #[arg(long)]
+    output_format: Option<String>,
+
+    /// Output file (single image) or directory; defaults to the current directory
+    #[arg(long)]
+    out: Option<PathBuf>,
+
+    /// Skip the cost confirmation prompt (credits are still checked first)
+    #[arg(long)]
+    yes: bool,
 }
 
 #[derive(Args)]
@@ -247,6 +310,7 @@ async fn run() -> Result<()> {
                 .context("could not initialize HTTP client")?;
             match command {
                 CliCommand::Prompt(args) => prompt_command(&client, &settings, args, as_json).await,
+                CliCommand::Image(args) => image::run(&client, &settings, args, as_json).await,
                 CliCommand::Models(args) => models_command(&client, &settings, args, as_json).await,
                 CliCommand::Doctor => doctor_command(&client, &settings, as_json).await,
                 CliCommand::Chat(args) => chat_command(&client, &settings, args).await,
@@ -520,10 +584,24 @@ async fn prompt_command(
     args: PromptArgs,
     as_json: bool,
 ) -> Result<()> {
+    if !args.style.applies_foot_focus() && !matches!(args.focus, Focus::Auto) {
+        bail!(
+            "--focus applies only to the default soleflow style; omit it for --style {}",
+            args.style.as_str()
+        );
+    }
+    if args.generate_image {
+        if settings.provider != Provider::Openrouter {
+            bail!("--generate-image requires the OpenRouter provider; use --provider openrouter");
+        }
+        if as_json && !args.yes {
+            bail!("--json with --generate-image requires --yes to confirm the paid generation");
+        }
+    }
     let model = resolved_model(client, settings).await?;
     let content = make_prompt_input(&args)?;
     let messages = vec![
-        json!({"role":"system", "content": PROMPT_ARCHITECT}),
+        json!({"role":"system", "content": args.style.system_prompt()}),
         json!({"role":"user", "content": content}),
     ];
     let response = complete(client, settings, &model, &messages, None).await?;
@@ -552,6 +630,32 @@ async fn prompt_command(
         .get("model")
         .and_then(Value::as_str)
         .unwrap_or(&model);
+    // JSON mode generates quietly first so the single JSON object below
+    // can embed the image report; text mode generates after the prompt
+    // has been shown, further down.
+    let image_report = if args.generate_image && as_json {
+        Some(
+            image::generate(
+                client,
+                settings,
+                &image::ImageRequest {
+                    model: args.image_model.clone(),
+                    prompt: prompt.to_owned(),
+                    n: 1,
+                    aspect_ratio: None,
+                    resolution: None,
+                    quality: None,
+                    output_format: None,
+                    out: args.image_out.clone(),
+                    yes: args.yes,
+                    quiet: true,
+                },
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     if let Some(path) = args.out {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)
@@ -559,45 +663,69 @@ async fn prompt_command(
         }
         fs::write(&path, prompt).with_context(|| format!("could not write {}", path.display()))?;
         if as_json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "status": "success",
-                    "provider": settings.provider.as_str(),
+            let mut output = json!({
+                "status": "success",
+                "provider": settings.provider.as_str(),
                 "model": served_model,
-                    "prompt": prompt,
-                    "out": path,
-                }))?
-            );
+                "prompt": prompt,
+                "out": path,
+            });
+            if let Some(report) = &image_report {
+                output["image"] = serde_json::to_value(report)?;
+            }
+            println!("{}", serde_json::to_string_pretty(&output)?);
         } else {
             println!("{}", path.display());
         }
     } else if as_json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "status": "success",
-                "provider": settings.provider.as_str(),
+        let mut output = json!({
+            "status": "success",
+            "provider": settings.provider.as_str(),
             "model": served_model,
-                "prompt": prompt,
-            }))?
-        );
+            "prompt": prompt,
+        });
+        if let Some(report) = &image_report {
+            output["image"] = serde_json::to_value(report)?;
+        }
+        println!("{}", serde_json::to_string_pretty(&output)?);
     } else {
         println!("{prompt}");
+    }
+    if args.generate_image && !as_json {
+        image::generate(
+            client,
+            settings,
+            &image::ImageRequest {
+                model: args.image_model.clone(),
+                prompt: prompt.to_owned(),
+                n: 1,
+                aspect_ratio: None,
+                resolution: None,
+                quality: None,
+                output_format: None,
+                out: args.image_out.clone(),
+                yes: args.yes,
+                quiet: false,
+            },
+        )
+        .await?;
     }
     Ok(())
 }
 
 fn make_prompt_input(args: &PromptArgs) -> Result<Value> {
     let mut instruction = format!("Concept: {}", args.concept);
-    if !matches!(args.focus, Focus::Auto) {
-        instruction.push_str(&format!(
-            "\nRequired strongest foot focus: {}.",
-            args.focus.as_str()
-        ));
-    } else {
-        instruction
-            .push_str("\nSelect the strongest foot focus from the concept and reference image.");
+    if args.style.applies_foot_focus() {
+        if !matches!(args.focus, Focus::Auto) {
+            instruction.push_str(&format!(
+                "\nRequired strongest foot focus: {}.",
+                args.focus.as_str()
+            ));
+        } else {
+            instruction.push_str(
+                "\nSelect the strongest foot focus from the concept and reference image.",
+            );
+        }
     }
     if let Some(path) = &args.image {
         let bytes = fs::read(path)
@@ -1142,6 +1270,11 @@ mod tests {
             image: None,
             focus: Focus::Nails,
             out: None,
+            style: prompt_styles::PromptStyle::Soleflow,
+            generate_image: false,
+            image_model: None,
+            image_out: None,
+            yes: false,
         };
         let input = make_prompt_input(&args).expect("build prompt input");
         let input = input.as_str().expect("text-only prompt input");
@@ -1173,6 +1306,51 @@ mod tests {
         assert!(safe_write_path(&workspace, "../outside.txt").is_err());
 
         fs::remove_dir_all(workspace).expect("remove temporary workspace");
+    }
+
+    #[test]
+    fn plus_styles_skip_foot_focus_instruction() {
+        let args = PromptArgs {
+            concept: "A cozy cabin".to_owned(),
+            image: None,
+            focus: Focus::Auto,
+            out: None,
+            style: prompt_styles::PromptStyle::UnrealPlus,
+            generate_image: false,
+            image_model: None,
+            image_out: None,
+            yes: false,
+        };
+        let input = make_prompt_input(&args).expect("build prompt input");
+        let input = input.as_str().expect("text-only prompt input");
+        assert_eq!(input, "Concept: A cozy cabin");
+    }
+
+    #[tokio::test]
+    async fn foot_focus_is_rejected_for_plus_styles_before_any_request() {
+        let args = PromptArgs {
+            concept: "A cozy cabin".to_owned(),
+            image: None,
+            focus: Focus::Nails,
+            out: None,
+            style: prompt_styles::PromptStyle::AnimePlus,
+            generate_image: false,
+            image_model: None,
+            image_out: None,
+            yes: false,
+        };
+        let settings = Settings {
+            provider: Provider::Openrouter,
+            model: Some("openrouter/free".into()),
+            base_url: OPENROUTER_URL.into(),
+            api_key: Some("fixture".into()),
+            config_file: PathBuf::new(),
+        };
+        let error = prompt_command(&Client::new(), &settings, args, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("--focus applies only"), "{error}");
     }
 
     #[test]
