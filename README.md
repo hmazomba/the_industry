@@ -9,6 +9,23 @@ cargo run --release
 Type `/menu` for numbered provider, model, and workflow choices. Type naturally
 to chat with the agent. Configure the session without leaving the terminal:
 
+Chat responses stream as they arrive. Generation has a 60-second response-header
+deadline, a 45-second idle deadline between received chunks, and a 300-second
+overall deadline including the one permitted automatic retry. Keepalive comments
+reset the idle deadline but do not extend the overall deadline. Catalog discovery
+retains its separate short timeout. Press Ctrl+C during generation to close the
+connection and return to the session prompt; the upstream provider may continue
+processing if it does not support cancellation.
+
+A timeout before generation begins or HTTP 502/503/504 is retried once. Content,
+reasoning, or tool deltas prevent automatic replay. Malformed JSON and explicit
+upstream stream errors are reported separately from transport timeouts. Failed
+or cancelled turns are removed from conversation history. `/retry` resends the
+last failed message, including after changing models with `/models` or switching
+providers. A manual retry can repeat tools from an earlier completed tool round;
+file writes and shell commands still require approval. Free models remain subject
+to upstream availability and rate limits; the CLI never switches to paid models.
+
 ```text
 /provider ollama
 /models

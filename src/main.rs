@@ -12,6 +12,7 @@ use std::time::Duration;
 mod catalog;
 mod interactive;
 mod ollama;
+mod transport;
 
 const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1";
 const OLLAMA_URL: &str = "http://localhost:11434/v1";
@@ -638,7 +639,17 @@ async fn complete(
     messages: &[Value],
     with_tools: Option<bool>,
 ) -> Result<Value> {
-    let url = format!("{}/chat/completions", settings.base_url);
+    complete_live(client, settings, model, messages, with_tools, false).await
+}
+
+async fn complete_live(
+    client: &Client,
+    settings: &Settings,
+    model: &str,
+    messages: &[Value],
+    with_tools: Option<bool>,
+    display: bool,
+) -> Result<Value> {
     let mut body = json!({"model": model, "messages": messages});
     if settings.provider == Provider::Openrouter {
         catalog::verify_text_model(client, settings, model).await?;
@@ -648,9 +659,14 @@ async fn complete(
         body["tools"] = tool_definitions(allow_shell);
         body["tool_choice"] = json!("auto");
     }
-    let request = authorized_request(settings, client.post(url).json(&body))?;
-    let response = request.send().await.context("chat request failed")?;
-    checked_response(response, settings.api_key.as_deref()).await
+    transport::chat(
+        client,
+        settings,
+        &body,
+        display,
+        transport::Policy::default(),
+    )
+    .await
 }
 
 fn response_message(response: &Value) -> Result<Value> {
@@ -693,7 +709,8 @@ async fn agent_turn(
     messages: &mut Vec<Value>,
 ) -> Result<()> {
     for _ in 0..TOOL_MAX_ROUNDS {
-        let response = complete(client, settings, model, messages, Some(allow_shell)).await?;
+        let response =
+            complete_live(client, settings, model, messages, Some(allow_shell), true).await?;
         let message = response_message(&response)?;
         let tool_calls = message
             .get("tool_calls")
@@ -703,7 +720,7 @@ async fn agent_turn(
         messages.push(message.clone());
         if tool_calls.is_empty() {
             let text = response_text(&response)?;
-            if !text.trim().is_empty() {
+            if !text.trim().is_empty() && response["_soleflow_streamed"] != true {
                 println!("\nSoleflow> {}", text.trim());
             }
             return Ok(());

@@ -11,6 +11,8 @@ const HELP: &str = "Commands:
   /paste                 Enter multiple lines, finish with /end
   /save [path]           Save the most recent assistant response
   /status                Show provider, model, mode, and workspace
+  /retry                 Resend the last failed message
+  Ctrl+C                 Cancel generation and return to the prompt
   /clear                 Start a fresh conversation
   /exit                  Leave the session
 
@@ -223,6 +225,7 @@ pub async fn run(client: &Client, mut settings: Settings, args: ChatArgs) -> Res
             .unwrap_or("auto (local text model)")
     );
     println!("Type /menu to choose a provider, model, or workflow. /help lists commands.");
+    let mut failed_input: Option<String> = None;
     loop {
         let Some(mut input) = line(&format!("\n{} / {} > ", settings.provider.as_str(), mode))?
         else {
@@ -230,6 +233,14 @@ pub async fn run(client: &Client, mut settings: Settings, args: ChatArgs) -> Res
         };
         if input.is_empty() {
             continue;
+        }
+        if input == "/retry" {
+            if let Some(previous) = &failed_input {
+                input = previous.clone();
+            } else {
+                println!("No failed message to retry.");
+                continue;
+            }
         }
         if input == "/exit" || input == "/quit" {
             break;
@@ -306,7 +317,7 @@ pub async fn run(client: &Client, mut settings: Settings, args: ChatArgs) -> Res
         let checkpoint = messages.len();
         messages.push(json!({"role":"user","content":input}));
         println!("Working...");
-        let result: Result<()> = async {
+        let generation = async {
             let model = resolved_model(client, &settings).await?;
             if mode == "chat" {
                 agent_turn(
@@ -319,22 +330,32 @@ pub async fn run(client: &Client, mut settings: Settings, args: ChatArgs) -> Res
                 )
                 .await?;
             } else {
-                let response = complete(client, &settings, &model, &messages, None).await?;
+                let response =
+                    complete_live(client, &settings, &model, &messages, None, true).await?;
                 let text = response_text(&response)?;
                 if text.trim().is_empty() {
                     bail!("model returned no text; use /models to select another");
                 }
                 messages.push(json!({"role":"assistant","content":text}));
-                println!("\nSoleflow> {}", text.trim());
+                if response["_soleflow_streamed"] != true {
+                    println!("\nSoleflow> {}", text.trim());
+                }
             }
             Ok(())
-        }
-        .await;
+        };
+        let result: Result<()> = tokio::select! {
+            result = generation => result,
+            signal = tokio::signal::ctrl_c() => {
+                match signal { Ok(()) => Err(anyhow::anyhow!("Generation cancelled; connection closed")), Err(e) => Err(e.into()) }
+            }
+        };
         if let Err(error) = result {
             messages.truncate(checkpoint);
+            failed_input = Some(input);
             eprintln!(
-                "soleflow: {error:#}\nUse /provider or /models to update the session and retry."
+                "soleflow: {error:#}\nUse /retry to resend, /models to change models, or /provider to switch."
             );
+            println!("\nReady. The failed turn was not saved. Type /retry or enter a new message.");
         }
     }
     Ok(())
