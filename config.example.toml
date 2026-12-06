@@ -1,0 +1,6 @@
+# Copy to the path shown by `soleflow init` if you want to edit defaults.
+provider = "openrouter"
+model = "openrouter/free"
+# For Ollama, set provider = "ollama" and model to an installed model name.
+# base_url = "http://localhost:11434/v1"
+

@@ -221,3 +221,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Soleflow local artifacts and generated catalog dumps
+/artifacts/
+free-models.json
+huggingface-models.json
+ollama-models.json
+validation-prompt.txt
+ollama-validation-prompt.txt
