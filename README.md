@@ -143,9 +143,47 @@ soleflow image "A quiet studio still life" --image-model black-forest-labs/flux-
 
 In chat, `/image <prompt>` does the same against the workspace; `/image-model`
 shows or sets the model. In the `image-prompt` workflow, after a prompt is
-generated the CLI offers to render it as an image (same pricing, credit
-check, and one confirmation; the image is saved into the workspace).
-Declining or a failed image step leaves the prompt and conversation intact.
+generated it enters prompt review (below) instead of rendering blindly.
+
+### Review generations
+
+Every generation in the interactive session is reviewable before you
+move on. In the `image-prompt` workflow the finished prompt is shown
+with its verified render cost and credits first, then you choose:
+
+```text
+Render [y]     render it now (that y is the one cost confirmation)
+Revise [e]     describe a change; the text model rewrites the prompt
+               for free and you review the new prompt again
+Enter          keep the prompt text only — nothing is charged
+```
+
+After a render (from prompt review or `/image`), the image enters the
+review chain. Revision 1 is the first render; each update appends a new
+revision instead of replacing the record:
+
+```text
+Review [Enter]=approve, [e]=revise, [g]=regenerate, [d]=discard, [q]=finish
+```
+
+- **Approve** (Enter) keeps the revision as final.
+- **Revise** asks what should change, rewrites the prompt with the text
+  model, then renders again — with a fresh pricing/credits check and
+  its own confirmation, so a declined revision charges nothing and
+  keeps the current image.
+- **Regenerate** renders the same prompt again as a new variation
+  (paid, confirmed the same way).
+- **Discard** confirms, then deletes the current revision's files;
+  earlier revisions stay on disk.
+- **Finish** (`q`) leaves it unreviewed; `/review` reopens it anytime.
+
+The same chain is reachable outside the loop with `/review`, `/revise
+<feedback>`, and `/approve`; `/status` shows the current revision and
+verdict. Each revision appends a sidecar beside its image
+(`<image>.review.json`) recording the prompt, model, feedback, files,
+and actual cost, so the chain's history — and its running total — is
+inspectable after the session ends. Declining or a failed image step
+leaves the prompt and conversation intact.
 The one-shot command can do the same in a single run:
 
 ```powershell

@@ -14,6 +14,7 @@ mod image;
 mod interactive;
 mod ollama;
 mod prompt_styles;
+mod review;
 mod terminal_ui;
 mod transport;
 

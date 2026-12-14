@@ -11,6 +11,9 @@ const HELP: &str = "Commands:
   /style [name]          Prompt style: soleflow, anime-plus, unreal-plus
   /image <prompt>        Generate an image (paid; confirms cost first)
   /image-model [MODEL]   Show or set the image generation model
+  /review                Review the latest generation (approve, revise, regenerate)
+  /revise <feedback>     Update the latest generation from your feedback
+  /approve               Approve the latest generation as final
   /paste                 Enter multiple lines, finish with /end
   /save [path]           Save the most recent assistant response
   /status                Show provider, model, mode, and workspace
@@ -207,23 +210,57 @@ async fn hf(client: &Client, settings: &mut Settings, query: &str) -> Result<()>
     pull(client, settings, &model).await
 }
 
-/// After an image prompt is generated, offer to render it as an image.
-/// Pricing and credits are verified first; this single confirmation is
-/// the only prompt (execution itself does not ask again). Failures here
-/// leave the conversation untouched — the prompt text is already saved
-/// in history and the session simply returns to the prompt.
-async fn offer_image_generation(
+/// What to do with a freshly generated prompt before any money is spent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PromptOutcome {
+    /// Render this prompt as an image now.
+    Render(String),
+    /// Keep the prompt text only; do not render.
+    KeepOnly(String),
+}
+
+fn parse_prompt_decision(input: &str) -> &'static str {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" | "g" | "render" | "generate" | "image" => "render",
+        "e" | "r" | "revise" | "revision" | "edit" | "update" | "change" | "v" => "revise",
+        // Enter (and EOF, handled by the caller) keeps the prompt only:
+        // reviewing a prompt must never spend credits by default.
+        "" | "a" | "accept" | "keep" | "n" | "no" | "q" | "quit" | "exit" | "/exit" | "/quit"
+        | "text" | "skip" => "keep",
+        _ => "unknown",
+    }
+}
+
+/// Rewrite `current` from the user's feedback with the session's text
+/// model. Used for both prompt review and image revision, so an update
+/// request always reshapes the prompt before another paid render.
+async fn revise_prompt_text(
     client: &Client,
     settings: &Settings,
-    image_model: &str,
-    prompt: &str,
-    workspace: &Path,
-    messages: &mut Vec<Value>,
-) {
-    if settings.provider != Provider::Openrouter {
-        return;
+    style: prompt_styles::PromptStyle,
+    current: &str,
+    feedback: &str,
+) -> Result<String> {
+    let model = resolved_model(client, settings).await?;
+    let messages = vec![
+        json!({"role":"system","content":format!(
+            "{}\nYou are revising an existing image prompt. Apply only the requested change, keep everything else intact, and return only the full revised prompt.",
+            style.system_prompt()
+        )}),
+        json!({"role":"user","content":format!(
+            "Existing prompt:\n{current}\n\nRequested revision:\n{feedback}\nReturn only the full revised prompt."
+        )}),
+    ];
+    let response = complete(client, settings, &model, &messages, None).await?;
+    let revised = response_text(&response)?.trim().to_owned();
+    if revised.is_empty() {
+        bail!("the model returned no revised prompt; the current prompt was kept");
     }
-    let req = image::ImageRequest {
+    Ok(revised)
+}
+
+fn image_request(image_model: &str, prompt: &str, workspace: &Path) -> image::ImageRequest {
+    image::ImageRequest {
         model: Some(image_model.to_owned()),
         prompt: prompt.to_owned(),
         n: 1,
@@ -234,14 +271,10 @@ async fn offer_image_generation(
         out: Some(workspace.to_path_buf()),
         yes: true,
         quiet: false,
-    };
-    let prepared = match image::prepare_image(client, settings, &req).await {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            eprintln!("\nsoleflow: image generation unavailable: {error:#}");
-            return;
-        }
-    };
+    }
+}
+
+fn print_estimate(prepared: &image::PreparedImage) {
     println!(
         "\nGenerate this prompt as an image with {}? (estimated ${:.4}{})",
         prepared.model,
@@ -266,25 +299,321 @@ async fn offer_image_generation(
                 .unwrap_or("credit balance unavailable")
         ),
     }
-    if !confirm("Generate? [y/N] ") {
-        return;
+}
+
+/// The prompt review loop: render it, ask for a revision first (free —
+/// only the text model runs), or keep the prompt text only. Every
+/// revision loops back to this same choice with the new prompt. The
+/// verified cost is shown before the choice, so choosing `y` here is
+/// the single confirmation for the render — no second prompt follows.
+async fn prompt_review_loop(
+    client: &Client,
+    settings: &Settings,
+    style: prompt_styles::PromptStyle,
+    image_model: &str,
+    workspace: &Path,
+    mut prompt: String,
+    messages: &mut Vec<Value>,
+) -> PromptOutcome {
+    loop {
+        println!("\nPrompt review:\n{prompt}");
+        let req = image_request(image_model, &prompt, workspace);
+        match image::prepare_image(client, settings, &req).await {
+            Ok(prepared) => print_estimate(&prepared),
+            Err(error) => {
+                eprintln!("\nsoleflow: image generation unavailable: {error:#}");
+                return PromptOutcome::KeepOnly(prompt);
+            }
+        }
+        println!("Render as an image, revise it, or keep it text-only?");
+        let answer = match line("Render [y], revise [e], or keep prompt only [Enter]> ") {
+            Ok(Some(answer)) => answer,
+            Ok(None) => return PromptOutcome::KeepOnly(prompt),
+            Err(error) => {
+                eprintln!("\nsoleflow: {error:#}");
+                return PromptOutcome::KeepOnly(prompt);
+            }
+        };
+        match parse_prompt_decision(&answer) {
+            "render" => return PromptOutcome::Render(prompt),
+            "keep" => return PromptOutcome::KeepOnly(prompt),
+            "revise" => {
+                let feedback = match line("What should change? (Enter to stop revising)> ") {
+                    Ok(Some(feedback)) => feedback,
+                    _ => continue,
+                };
+                if feedback.is_empty() {
+                    continue;
+                }
+                messages.push(json!({"role":"user","content":feedback.clone()}));
+                match revise_prompt_text(client, settings, style, &prompt, &feedback).await {
+                    Ok(revised) => {
+                        prompt = revised.clone();
+                        messages.push(json!({"role":"assistant","content":revised}));
+                        println!("\nRevised prompt ready for review again.");
+                    }
+                    Err(error) => {
+                        eprintln!("\nsoleflow: revision failed: {error:#}");
+                    }
+                }
+            }
+            _ => println!("Choose y to render, e to revise, or Enter to keep the prompt only."),
+        }
+    }
+}
+
+/// Prepare (pricing + credits) and render. With `ask`, the verified
+/// cost is shown and confirmed here first; without it, the caller has
+/// already shown the estimate and taken the confirmation (the prompt
+/// review loop). Returns the report, or `None` when generation was
+/// declined or could not be prepared — callers treat that as "keep the
+/// current revision". Credits are re-checked either way.
+async fn render_paid_image(
+    client: &Client,
+    settings: &Settings,
+    image_model: &str,
+    prompt: &str,
+    workspace: &Path,
+    ask: bool,
+) -> Option<image::ImageReport> {
+    if settings.provider != Provider::Openrouter {
+        return None;
+    }
+    let req = image_request(image_model, prompt, workspace);
+    let prepared = match image::prepare_image(client, settings, &req).await {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            eprintln!("\nsoleflow: image generation unavailable: {error:#}");
+            return None;
+        }
+    };
+    if ask {
+        print_estimate(&prepared);
+        if !confirm("Generate? [y/N] ") {
+            println!("No generation requested — nothing was charged.");
+            return None;
+        }
     }
     match image::execute_prepared(client, settings, &req, &prepared).await {
         Ok(report) => {
             if let Some(cost) = report.usage_cost_usd {
                 println!("Actual cost: ${cost:.4}");
             }
-            messages.push(json!({
-                "role":"assistant",
-                "content":format!(
-                    "[Generated image with {} saved to {}]",
-                    report.model,
-                    report.files.join(", ")
-                )
-            }));
+            Some(report)
         }
         Err(error) => {
             eprintln!("\nsoleflow: image generation failed: {error:#}");
+            None
+        }
+    }
+}
+
+fn persist_chain(chain: &review::ReviewChain) {
+    match chain.write_sidecar() {
+        Ok(path) => println!("Review chain saved to {}", path.display()),
+        Err(error) => eprintln!("\nsoleflow: could not save the review chain: {error:#}"),
+    }
+}
+
+fn note_generated(messages: &mut Vec<Value>, chain: &review::ReviewChain) {
+    let current = chain.current();
+    messages.push(json!({
+        "role":"assistant",
+        "content":format!(
+            "[Generated image revision {} with {} saved to {}]",
+            current.revision,
+            current.model,
+            current.files.join(", ")
+        )
+    }));
+}
+
+/// One revision step: reshape the current prompt from feedback, confirm
+/// and render it (paid), then append it to the chain. Declining the
+/// render or a failed rewrite leaves the chain untouched.
+#[allow(clippy::too_many_arguments)]
+async fn apply_revision(
+    client: &Client,
+    settings: &Settings,
+    image_model: &str,
+    style: prompt_styles::PromptStyle,
+    workspace: &Path,
+    chain: &mut review::ReviewChain,
+    feedback: &str,
+    messages: &mut Vec<Value>,
+) -> Result<()> {
+    let revised =
+        revise_prompt_text(client, settings, style, chain.current_prompt(), feedback).await?;
+    println!("\nRevised prompt:\n{revised}");
+    let Some(report) =
+        render_paid_image(client, settings, image_model, &revised, workspace, true).await
+    else {
+        bail!(
+            "no new image was generated; revision {} was kept",
+            chain.revision()
+        );
+    };
+    messages.push(json!({"role":"user","content":feedback}));
+    chain.record_revision(&report, Some(feedback.to_owned()));
+    note_generated(messages, chain);
+    persist_chain(chain);
+    Ok(())
+}
+
+/// One regeneration step: render the current prompt again as a new
+/// revision (still paid, still confirmed) without changing the prompt.
+#[allow(clippy::too_many_arguments)]
+async fn apply_regeneration(
+    client: &Client,
+    settings: &Settings,
+    image_model: &str,
+    workspace: &Path,
+    chain: &mut review::ReviewChain,
+    messages: &mut Vec<Value>,
+) -> Result<()> {
+    let prompt = chain.current_prompt().to_owned();
+    let Some(report) =
+        render_paid_image(client, settings, image_model, &prompt, workspace, true).await
+    else {
+        bail!(
+            "no new image was generated; revision {} was kept",
+            chain.revision()
+        );
+    };
+    chain.record_revision(&report, Some("regenerated the same prompt".into()));
+    note_generated(messages, chain);
+    persist_chain(chain);
+    Ok(())
+}
+
+/// The image review loop, entered right after every paid generation and
+/// again via `/review`. Approving the latest revision ends the chain;
+/// revise/regenerate append a new revision and review that instead, so
+/// the user iterates until the image is right. Each new render repeats
+/// the pricing/credits check and its own confirmation — nothing is
+/// charged for a revision the user declines at that prompt.
+#[allow(clippy::too_many_arguments)]
+async fn image_review_loop(
+    client: &Client,
+    settings: &Settings,
+    image_model: &str,
+    style: prompt_styles::PromptStyle,
+    workspace: &Path,
+    chain: &mut review::ReviewChain,
+    messages: &mut Vec<Value>,
+) {
+    loop {
+        println!("\n{}", chain.summary());
+        if chain.status == review::ReviewStatus::Approved {
+            println!("This revision is approved. Revise or regenerate to start a new one.");
+        } else if chain.status == review::ReviewStatus::Discarded {
+            println!("This revision was discarded. Revise or regenerate to start a new one.");
+        }
+        let answer = match line(
+            "Review [Enter]=approve, [e]=revise, [g]=regenerate, [d]=discard, [q]=finish> ",
+        ) {
+            Ok(Some(answer)) => answer,
+            Ok(None) => {
+                chain.finish();
+                persist_chain(chain);
+                return;
+            }
+            Err(error) => {
+                eprintln!("\nsoleflow: {error:#}");
+                chain.finish();
+                return;
+            }
+        };
+        match review::parse_decision(&answer) {
+            review::ReviewDecision::Approve => {
+                chain.approve();
+                persist_chain(chain);
+                messages.push(json!({
+                    "role":"assistant",
+                    "content":format!(
+                        "[User approved generation revision {}: {}]",
+                        chain.revision(),
+                        chain.current().files.join(", ")
+                    )
+                }));
+                println!(
+                    "Approved revision {} — {} saved. Use /review anytime to revisit it.",
+                    chain.revision(),
+                    chain.current().files.join(", ")
+                );
+                return;
+            }
+            review::ReviewDecision::Finish => {
+                chain.finish();
+                persist_chain(chain);
+                println!(
+                    "Left unreviewed. Use /review or /revise <feedback> anytime to continue the chain."
+                );
+                return;
+            }
+            review::ReviewDecision::Discard => {
+                if !confirm(&format!(
+                    "Delete the revision {} file(s)? [y/N] ",
+                    chain.revision()
+                )) {
+                    continue;
+                }
+                let deleted = chain.discard_current();
+                for file in &deleted {
+                    if let Err(error) = fs::remove_file(file) {
+                        eprintln!("soleflow: could not delete {}: {error}", file.display());
+                    } else {
+                        println!("Deleted {}", file.display());
+                    }
+                }
+                persist_chain(chain);
+                messages.push(json!({
+                    "role":"assistant",
+                    "content":format!("[User discarded generation revision {}]", chain.revision())
+                }));
+                return;
+            }
+            review::ReviewDecision::Regenerate => {
+                if let Err(error) =
+                    apply_regeneration(client, settings, image_model, workspace, chain, messages)
+                        .await
+                {
+                    eprintln!("\nsoleflow: {error:#}");
+                }
+            }
+            review::ReviewDecision::Revise => {
+                let feedback =
+                    match line("What should change in this generation? (Enter to go back)> ") {
+                        Ok(Some(feedback)) => feedback,
+                        Ok(None) => continue,
+                        Err(error) => {
+                            eprintln!("\nsoleflow: {error:#}");
+                            continue;
+                        }
+                    };
+                if feedback.is_empty() {
+                    continue;
+                }
+                if let Err(error) = apply_revision(
+                    client,
+                    settings,
+                    image_model,
+                    style,
+                    workspace,
+                    chain,
+                    &feedback,
+                    messages,
+                )
+                .await
+                {
+                    eprintln!("\nsoleflow: {error:#}");
+                }
+            }
+            review::ReviewDecision::Unknown => {
+                println!(
+                    "Choose Enter to approve, e to revise, g to regenerate, d to discard, or q to finish."
+                );
+            }
         }
     }
 }
@@ -304,6 +633,7 @@ pub async fn run(client: &Client, mut settings: Settings, args: ChatArgs) -> Res
     let terminal = terminal_ui::Terminal::detect();
     print!("{}", terminal.welcome(&settings, &workspace));
     let mut failed_input: Option<String> = None;
+    let mut last_chain: Option<review::ReviewChain> = None;
     loop {
         let Some(mut input) = line(&terminal_ui::Terminal::detect().prompt(&settings, &mode))?
         else {
@@ -358,7 +688,7 @@ pub async fn run(client: &Client, mut settings: Settings, args: ChatArgs) -> Res
                         let modes=["chat","image-prompt","video-prompt","speech-script"];
                         let next=if arg.is_empty() {for (i,m) in modes.iter().enumerate() {println!("{}. {m}",i+1);} let Some(i)=choose(modes.len())? else {return Ok(());}; modes[i]} else {arg};
                         if !modes.contains(&next) {bail!("choose chat, image-prompt, video-prompt, or speech-script");}
-                        mode=next.into(); messages=vec![json!({"role":"system","content":system(&mode, prompt_style)})];
+                        mode=next.into(); messages=vec![json!({"role":"system","content":system(&mode, prompt_style)})]; last_chain=None;
                         println!("Workflow: {mode}. Started a fresh conversation.");
                     }
                     "/style" => {
@@ -369,14 +699,38 @@ pub async fn run(client: &Client, mut settings: Settings, args: ChatArgs) -> Res
                         else {println!("Prompt style: {}. Applies to the image-prompt workflow.",next.as_str());}
                     }
                     "/hf" | "/pull" => {let value=if arg.is_empty() {line(if command=="/hf" {"Search terms> "} else {"Model ID> "})?.unwrap_or_default()} else {arg.into()}; if !value.is_empty() {if command=="/hf" {hf(client,&mut settings,&value).await?;} else {pull(client,&mut settings,&value).await?;}}}
-                    "/status" => println!("Provider: {}\nModel: {}\nEndpoint: {}\nWorkflow: {}\nWorkspace: {}\nShell: {}",settings.provider.as_str(),settings.model.as_deref().unwrap_or("auto"),settings.base_url,mode,workspace.display(),args.allow_shell),
+                    "/status" => println!("Provider: {}\nModel: {}\nEndpoint: {}\nWorkflow: {}\nWorkspace: {}\nShell: {}\nReview: {}",settings.provider.as_str(),settings.model.as_deref().unwrap_or("auto"),settings.base_url,mode,workspace.display(),args.allow_shell,last_chain.as_ref().map(|c| format!("revision {} ({})",c.revision(),c.status.as_str())).unwrap_or_else(|| "no generation yet".into())),
                     "/image" => {
                         let prompt_text=if arg.is_empty() {line("Image prompt> ")?.unwrap_or_default()} else {arg.to_owned()};
                         if prompt_text.trim().is_empty() {bail!("usage: /image <prompt>");}
-                        image::generate(client,&settings,&image::ImageRequest{model:Some(image_model.clone()),prompt:prompt_text,n:1,aspect_ratio:None,resolution:None,quality:None,output_format:None,out:Some(workspace.clone()),yes:false,quiet:false}).await?;
+                        let report=image::generate(client,&settings,&image::ImageRequest{model:Some(image_model.clone()),prompt:prompt_text,n:1,aspect_ratio:None,resolution:None,quality:None,output_format:None,out:Some(workspace.clone()),yes:false,quiet:false}).await?;
+                        if report.status=="success" {
+                            let mut chain=review::ReviewChain::new(&report);
+                            note_generated(&mut messages,&chain);
+                            persist_chain(&chain);
+                            image_review_loop(client,&settings,&image_model,prompt_style,&workspace,&mut chain,&mut messages).await;
+                            last_chain=Some(chain);
+                        }
+                    }
+                    "/review" => {
+                        let Some(chain)=&mut last_chain else {bail!("no generation to review yet; generate an image with /image or the image-prompt workflow first");};
+                        image_review_loop(client,&settings,&image_model,prompt_style,&workspace,chain,&mut messages).await;
+                    }
+                    "/revise" => {
+                        if last_chain.is_none() {bail!("no generation to revise yet; generate an image first");}
+                        let feedback=if arg.is_empty() {line("What should change in the latest generation?> ")?.unwrap_or_default()} else {arg.to_owned()};
+                        if feedback.trim().is_empty() {bail!("usage: /revise <feedback describing the change>");}
+                        let chain=last_chain.as_mut().expect("checked above");
+                        apply_revision(client,&settings,&image_model,prompt_style,&workspace,chain,&feedback,&mut messages).await?;
+                        image_review_loop(client,&settings,&image_model,prompt_style,&workspace,chain,&mut messages).await;
+                    }
+                    "/approve" => {
+                        let Some(chain)=&mut last_chain else {bail!("no generation to approve yet");};
+                        chain.approve(); persist_chain(chain);
+                        println!("Approved revision {} — {}.",chain.revision(),chain.current().files.join(", "));
                     }
                     "/image-model" => {if arg.is_empty() {println!("Image model: {image_model}");} else {image_model=arg.to_owned(); println!("Image model: {image_model}");}}
-                    "/clear" => {messages=vec![json!({"role":"system","content":system(&mode, prompt_style)})]; println!("Conversation cleared.");}
+                    "/clear" => {messages=vec![json!({"role":"system","content":system(&mode, prompt_style)})]; last_chain=None; println!("Conversation cleared.");}
                     "/save" => {
                         let text=messages.iter().rev().find(|m| m["role"]=="assistant" && m["content"].is_string()).and_then(|m| m["content"].as_str()).context("no assistant response to save")?;
                         let path=if arg.is_empty() {line("Output filename inside workspace> ")?.unwrap_or_default()} else {arg.into()};
@@ -452,17 +806,52 @@ pub async fn run(client: &Client, mut settings: Settings, args: ChatArgs) -> Res
                 "soleflow: {error:#}\nUse /retry to resend, /models to change models, or /provider to switch."
             );
             println!("\nReady. The failed turn was not saved. Type /retry or enter a new message.");
-        } else if mode == "image-prompt" {
-            if let Some(prompt_text) = completed_prompt {
-                offer_image_generation(
-                    client,
-                    &settings,
-                    &image_model,
-                    &prompt_text,
-                    &workspace,
-                    &mut messages,
-                )
-                .await;
+        } else if mode == "image-prompt"
+            && let Some(prompt_text) = completed_prompt
+            && settings.provider == Provider::Openrouter
+        {
+            // Review the prompt before spending anything: revise it
+            // for free, render it, or keep it text-only. A render
+            // then enters the image review chain.
+            match prompt_review_loop(
+                client,
+                &settings,
+                prompt_style,
+                &image_model,
+                &workspace,
+                prompt_text,
+                &mut messages,
+            )
+            .await
+            {
+                PromptOutcome::KeepOnly(_) => {}
+                PromptOutcome::Render(final_prompt) => {
+                    if let Some(report) = render_paid_image(
+                        client,
+                        &settings,
+                        &image_model,
+                        &final_prompt,
+                        &workspace,
+                        false,
+                    )
+                    .await
+                    {
+                        let mut chain = review::ReviewChain::new(&report);
+                        note_generated(&mut messages, &chain);
+                        persist_chain(&chain);
+                        image_review_loop(
+                            client,
+                            &settings,
+                            &image_model,
+                            prompt_style,
+                            &workspace,
+                            &mut chain,
+                            &mut messages,
+                        )
+                        .await;
+                        last_chain = Some(chain);
+                    }
+                }
             }
         }
     }
@@ -498,6 +887,18 @@ mod tests {
                 .contains("Unreal Engine 5")
         );
         assert!(system("chat", prompt_styles::PromptStyle::UnrealPlus).contains("Soleflow"));
+    }
+    #[test]
+    fn prompt_review_defaults_to_keeping_text_only() {
+        // Enter must never spend credits: it keeps the prompt text only.
+        assert_eq!(parse_prompt_decision(""), "keep");
+        assert_eq!(parse_prompt_decision("n"), "keep");
+        assert_eq!(parse_prompt_decision("/exit"), "keep");
+        assert_eq!(parse_prompt_decision("y"), "render");
+        assert_eq!(parse_prompt_decision("render"), "render");
+        assert_eq!(parse_prompt_decision("e"), "revise");
+        assert_eq!(parse_prompt_decision("revise"), "revise");
+        assert_eq!(parse_prompt_decision("maybe later"), "unknown");
     }
     #[test]
     fn default_launch_enters_interactive_mode() {

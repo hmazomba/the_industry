@@ -360,9 +360,11 @@ fn out_plan(out: &Option<PathBuf>, n: u32) -> Result<OutPlan> {
 fn output_path(plan: &OutPlan, model: &str, index: usize, total: usize, ext: &str) -> PathBuf {
     match plan {
         OutPlan::Dir(dir) => {
+            // Nanosecond stamp: revisions rendered back-to-back in a
+            // review chain must never reuse the previous revision's path.
             let stamp = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
+                .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let suffix = if total > 1 {
                 format!("-{}", index + 1)
