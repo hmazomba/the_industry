@@ -1,0 +1,98 @@
+name: Release
+on:
+  push:
+    tags: ["v[0-9]*"]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Create a GitHub release from the packaged artifacts"
+        type: boolean
+        default: false
+permissions:
+  contents: read
+env:
+  GIT_DEFAULT_HASH: sha256
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            binary: soleflow
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            binary: soleflow.exe
+            archive: zip
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.head_ref || github.ref_name }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test and build (locked)
+        run: |
+          cargo test --locked
+          cargo build --release --locked
+      - name: Package
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            tag="${{ github.ref_name }}"
+          else
+            tag="v${version}"
+          fi
+          name="soleflow-${tag}-${{ matrix.target }}"
+          stage="package/${name}"
+          mkdir -p "${stage}" dist
+          cp "target/release/${{ matrix.binary }}" "${stage}/"
+          cp README.md LICENSE "${stage}/"
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            powershell.exe -NoProfile -Command "Compress-Archive -Path 'package/${name}/*' -DestinationPath 'dist/${name}.zip' -Force"
+          else
+            tar -czf "dist/${name}.tar.gz" -C package "${name}"
+          fi
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "asset=dist/${name}.${{ matrix.archive }}" >> "${GITHUB_OUTPUT}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: soleflow-${{ matrix.target }}
+          path: ${{ steps.meta.outputs.asset }}
+          if-no-files-found: error
+  release:
+    name: Publish release
+    if: github.event_name == 'push' || inputs.publish == true
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum soleflow-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build.outputs.tag }}
+          name: Soleflow ${{ needs.build.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/soleflow-*
+            dist/SHA256SUMS.txt
